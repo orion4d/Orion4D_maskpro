@@ -2,6 +2,32 @@
 🇫🇷 [Lire la version française](README_FR.md)
 
 # Orion4D MaskPro
+
+### New in 1.2 — independent palettes and vector masks
+
+The language menu in the top bar offers English (default), French, German, Spanish and Italian. The browser remembers the choice. Double-click a pixel or path layer name to edit up to 36 characters. Enter confirms and Esc cancels. Custom names remain unchanged when switching languages.
+
+The editor has one protected **Background**, containing the ComfyUI input image, independent pixel masks, and editable Bézier Path layers. Existing 1.1 projects migrate automatically. The collapsible Layers palette sits beside the left toolbar; tool specifications sit beside Layers. Global Tools and AI occupy a separate right palette, toggled with the toolbar's top icon. Single-click selects a tool; double-click opens its specifications, and double-click again folds them without deselecting the tool. Undo/redo restores the whole document (50 steps).
+
+The Pen draws editable Bézier curves in SVG. Closing a new path leaves its interior transparent and does not change the mask. Existing projects keep their vector fills. To remove them from a layer, select it and double-click the Pen to access its settings. Use **P** for Pen, **V** for path selection, **D** for direct selection and **F** for Shape Builder.
+
+The Pen matches Generative Paint's temporary tools: Ctrl for Direct, Alt for Convert, and Ctrl+Alt for Segment. The active tool is highlighted in its palette. Guides keep a constant screen thickness and anchors a constant screen size at every zoom. Hover magnetism automatically switches between adding/removing anchors, closing, resuming and joining open paths. Convert/Alt-click toggles corner/smooth points; dragging creates smooth handles. **New path** belongs to the Layers palette. Path selection searches all visible Path layers and activates the picked layer without opening Pen settings. Drag in empty space for a multi-layer marquee; Shift-click toggles paths and Shift-marquee adds paths. Drag a selected path to move the group, drag a bounding-box corner to resize, or drag the top circular handle to rotate. Shift constrains movement, preserves scale proportions or snaps rotation to 15 degrees. Delete removes selected paths; Escape clears the path selection. Direct selection has no separate toolbar icon.
+
+Each layer has **eye**, **M** (isolate, click again to restore other layers) and **P** (protect transparent areas) controls. P captures the current painted extent: grayscale edits and erasing remain possible inside it, while painting outside is blocked. Vector protection stays vector-based. Delete removes the active layer from the Layers palette; Background remains protected.
+
+Brush and Eraser share one palette (**X** swaps them). Freehand (**L**) and polygonal lasso (**K**) use an animated black and white outline that stays one screen pixel wide. Zoom from 10% to 20,000% with the wheel, the progressive slider or by entering a percentage. Hand settings provide fit, 100% and recenter actions. Pixel tools and AI affect the active visible pixel layer. After three vertices, the polygonal lasso snaps to the first vertex within nine screen pixels. A small circle beside the pointer signals that a click will close the polygon. Right-click also closes it.
+
+Double-click a selection tool to enable **Add** when **Autofill** is off. Freehand and polygonal lasso, rectangle and ellipse each have their own setting. Hold Shift to add or Ctrl+Shift to subtract. With Add off, click outside to deselect. **Ctrl+D** clears the selection in either mode. Linear and radial gradients respect the active selection and its feathered edges, including when you start the drag outside.
+
+Press **R** on a visible, nonempty pixel layer to transform its whole mask. Drag inside the frame to move it, drag a corner to scale, or drag the round handle to rotate. Shift constrains the axis, preserves proportions or snaps to 15° increments. Escape cancels the current gesture. Each release commits one undoable step. Press Enter to confirm and return to the previous tool. Saved masks are clipped to image bounds.
+
+The Layers panel shows thumbnails, an interactive navigator and display preferences. Click or drag in the navigator to pan. The pixel grid appears at 800% zoom. Mask preview color, opacity and the grid setting are stored locally in the browser and do not affect exported masks. The shortcut bar follows the current tool and selection.
+
+Shape Builder uses Generative Paint’s Paper.js curve engine and topology helpers. Click or drag over regions in Shapes or Enclosed mode. Alt or Subtract removes regions from the temporary selection. Set the grayscale level and press Enter or click **Créer le masque** to create an independent pixel mask at the image resolution. The source paths remain editable.
+
+**Save & Close** flattens all visible mask layers at the input resolution for ComfyUI, respects M isolation, and saves their editable state to `project.json` for reopening. Export writes the same mask as an opaque grayscale PNG. Pixel layers use lighten blending (maximum at full opacity); vector fills follow stack order, so black fills can cut into masks below them. Guides and the protected base layers are excluded from output.
+
+The existing per-node cache is still cleared when ComfyUI starts. The node's Clear Mask also removes the editable project. Restart ComfyUI and reload its frontend after updating. Vector dependencies are bundled locally.
 ***Advanced mask editor for ComfyUI, non-destructive editing with professional selection tools, custom PNG brushes, embedded preview, and fullscreen editor.***
 
 <img width="1541" height="903" alt="image" src="https://github.com/user-attachments/assets/620e654b-7823-4321-8df1-424bf40fbe24" />
@@ -83,8 +109,10 @@ git clone [https://github.com/orion4d/Orion4D_maskpro.git](https://github.com/or
 |--------|--------|
 | **Mouse Wheel** | Zoom centered on cursor |
 | **Z** | Zoom Tool (Alt = zoom out) |
-| **H** (hold) | Temporary Hand Tool (pan) |
-| **Space** | Pan |
+| **H** | Switch to the Hand tool |
+| **Space** (hold) | Pan temporarily, even between Pen anchors |
+| **Ctrl+D** | Deselect |
+| **R** | Transform the active pixel mask |
 | **Q** (hold) | Move active selection to cursor |
 | **Esc** | Clear selection / Cancel polygon |
 

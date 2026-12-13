@@ -6,6 +6,7 @@
 
   // ---------- helpers
   const $ = (id)=>document.getElementById(id);
+  const {t:translate,message}=window.MaskProI18n;
   const qs=(s,r=document)=>r.querySelector(s);
   const qsa=(s,r=document)=>Array.from(r.querySelectorAll(s));
   const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
@@ -21,7 +22,9 @@
   const toolPalette=$("toolPalette"), rightbar=$("toolSettings");
 
   // top global bar
-  const zoomEl=$("zoom"), zoomVal=$("zoomVal"), maskOnlyEl=$("maskOnly");
+  const zoomEl=$("zoom"), zoomSlider=$("zoomSlider"), maskOnlyEl=$("maskOnly");
+  const minZoom=+zoomEl.min/100, maxZoom=+zoomEl.max/100;
+  const outline=window.createMaskProOutline(center,canOv);
   const clearBtn=$("clear"), clearSelectionBtn=$("clearSelection"), fillSelectionBtn=$("fillSelection"), invertBtn=$("invert"), exportBtn=$("export"), saveBtn=$("saveClose");
   const applyBlurBtn=$("applyBlur"), applySmoothBtn=$("applySmooth"), applyImgThresholdBtn=$("applyImgThreshold");
   const applyMaskThresholdBtn=$("applyMaskThreshold"), applyDilateBtn=$("applyDilate"), applyErodeBtn=$("applyErode");
@@ -41,26 +44,35 @@
   const lassoAutofill=$("lassoAutofill"), polyAutofill=$("polyAutofill"), ellAutofill=$("ellAutofill"), ellCenter=$("ellCenter");
   const rectAutofill=$("rectAutofill"), rectCenter=$("rectCenter"), gradRadial=$("gradRadial");
   const wandAdd=$("wandAdd"), wandSub=$("wandSub");
+  const selectionPrefixes={lasso:'lasso',poly:'poly',ellipse:'ell',rect:'rect'};
+  function addSelection(){
+    const prefix=selectionPrefixes[tool];
+    return shiftHeld || (prefix && !$(prefix+'Autofill').checked && $(prefix+'Add').checked);
+  }
 
   const nodeId=new URLSearchParams(location.search).get("node_id");
 
   // ---------- constants & state
   const BRUSH_BASE='/extensions/Orion4D_maskpro/brushes/', BRUSH_MAX=2048, STROKE_MAX_OPACITY=255;
-  let W=0, H=0, zoom=1, tool="brush", alphaBuf=null, currentSelection=null, selectionEdges=null, hasActiveSelection=false;
+  let W=0, H=0, zoom=1, tool="brush", alphaBuf=null, currentSelection=null, hasActiveSelection=false;
   let drawing=false, panning=false, hHeld=false, ctrlHeld=false, altHeld=false, shiftHeld=false, qHeld=false, panStart={x:0,y:0,sl:0,st:0}, trackingMove=false;
   let movingSelection=false, moveSelStart={x:0,y:0};
   let cursorX=0, cursorY=0, lastX=null, lastY=null, startX=0, startY=0;
   const lassoPts=[], polyPts=[]; let polyActive=false; let curX=0, curY=0;
-  let ERASE=false; const setEraseUI=()=>eraseToggleBtn.classList.toggle("on",ERASE);
+  let ERASE=false; const setEraseUI=()=>{eraseToggleBtn.classList.toggle('on',ERASE);$('brushPaint').classList.toggle('on',!ERASE);qs('[data-tool="brush"]').classList.toggle('erase-mode',ERASE);};
   
-  let toolBeforePan = null;
   let originalBackgroundImage = null;
   let strokeBuffer = null;
+  let layerEditor = null, aiBusy = false;
   // history
   const undoStack=[], redoStack=[], MAX_HIST=50;
-  const pushHistory=()=>{ if(!alphaBuf) return; undoStack.push(new Uint8ClampedArray(alphaBuf)); if(undoStack.length>MAX_HIST) undoStack.shift(); redoStack.length=0; };
-  const undo=()=>{ if(!undoStack.length) return; redoStack.push(new Uint8ClampedArray(alphaBuf)); alphaBuf.set(undoStack.pop()); refreshOverlay(); };
-  const redo=()=>{ if(!redoStack.length) return; undoStack.push(new Uint8ClampedArray(alphaBuf)); alphaBuf.set(redoStack.pop()); refreshOverlay(); };
+  const snapshot=()=>layerEditor ? layerEditor.snapshot() : new Uint8ClampedArray(alphaBuf);
+  const restore=state=>{ if(layerEditor) layerEditor.restore(state); else alphaBuf.set(state); refreshOverlay(); };
+  const pushHistory=()=>{ if(!alphaBuf) return; undoStack.push(snapshot()); if(undoStack.length>MAX_HIST) undoStack.shift(); redoStack.length=0; };
+  const undo=()=>{ if(!undoStack.length || drawing || aiBusy || layerEditor?.busy()) return; redoStack.push(snapshot()); restore(undoStack.pop()); };
+  const redo=()=>{ if(!redoStack.length || drawing || aiBusy || layerEditor?.busy()) return; undoStack.push(snapshot()); restore(redoStack.pop()); };
+  const pixelEditable=()=>!aiBusy && (!layerEditor || layerEditor.pixelEditable());
+  const visibleMask=()=>layerEditor ? layerEditor.composite() : alphaBuf;
 
   // ---------- layout & drawing
   let stageOffsetX = 0;
@@ -84,15 +96,24 @@
     stage.style.top = `${stageOffsetY}px`;
     stage.style.transformOrigin = "0 0";
     stage.style.transform = `scale(${zoom})`;
+    stage.classList.toggle('pixelated', zoom >= 4);
+    if(layerEditor){refreshOverlay();layerEditor.syncView();}
   }
 
   function setSize(w,h){W=w;H=h;canImg.width=W;canImg.height=H;canOv.width=W;canOv.height=H; updateStageLayout();}
   function drawBackground(img){ctxI.clearRect(0,0,W,H); if(img) ctxI.drawImage(img,0,0,W,H);}
 
+  function setZoom(z) {
+    zoom = clamp(z, minZoom, maxZoom);
+    zoomEl.value = Math.round(zoom*100);
+    zoomSlider.value = Math.round(zoomSlider.max*Math.log(zoom/minZoom)/Math.log(maxZoom/minZoom));
+    zoomSlider.setAttribute('aria-valuetext', zoomEl.value+' %');
+    updateStageLayout();
+  }
+
   function applyZoom(z, centerPoint = null){
-    const rect = center.getBoundingClientRect();
     if (!centerPoint) {
-      centerPoint = { x: rect.width / 2, y: Math.min(rect.height / 2, 180), scrollX: center.scrollLeft, scrollY: center.scrollTop };
+      centerPoint = { x: center.clientWidth/2, y: Math.min(center.clientHeight,H*zoom)/2, scrollX: center.scrollLeft, scrollY: center.scrollTop };
     }
 
     const oldZoom = zoom || 1;
@@ -101,15 +122,11 @@
     const focusImgX = (centerPoint.scrollX + centerPoint.x - oldOffX) / oldZoom;
     const focusImgY = (centerPoint.scrollY + centerPoint.y - oldOffY) / oldZoom;
 
-    zoom = clamp(z, 0.1, 10);
-    updateStageLayout();
-    zoomEl.value = Math.round(zoom * 100);
-    qs("#zoomVal").textContent = `${Math.round(zoom * 100)}%`;
-
+    setZoom(z);
     center.scrollLeft = Math.max(0, focusImgX * zoom + stageOffsetX - centerPoint.x);
     center.scrollTop = Math.max(0, focusImgY * zoom + stageOffsetY - centerPoint.y);
+    layerEditor?.syncView();
   }
-
   function centerTopView(){
     requestAnimationFrame(()=>{
       updateStageLayout();
@@ -120,24 +137,22 @@
 
   function fitToViewport(){
     const vb=center.getBoundingClientRect(), padX=56, padY=32;
-    const z=Math.max(0.1,Math.min((vb.width-padX)/W,(vb.height-padY)/H));
-    zoom = clamp(z, 0.1, 10);
-    updateStageLayout();
-    zoomEl.value = Math.round(zoom * 100);
-    qs("#zoomVal").textContent = `${Math.round(zoom * 100)}%`;
+    setZoom(Math.min((vb.width-padX)/W,(vb.height-padY)/H));
     centerTopView();
   }
 
   function screenToImage(cx,cy){ const r=canOv.getBoundingClientRect(); return [(cx-r.left)/zoom, (cy-r.top)/zoom]; }
 
   (function(){
-    let dragging=false,startX=0,startW=360; const parseCols=()=>(getComputedStyle(appMain).gridTemplateColumns||"64px 1fr 8px 360px").split(" ");
-    resizer.addEventListener("mousedown",(e)=>{dragging=true;startX=e.clientX;startW=parseInt(parseCols()[3])||360;document.body.style.cursor="col-resize";e.preventDefault();});
-    window.addEventListener("mousemove",(e)=>{if(!dragging)return;const dx=e.clientX-startX;const w=clamp(startW-dx,220,680);appMain.style.gridTemplateColumns=`64px 1fr 8px ${w}px`; requestAnimationFrame(updateStageLayout);});
+    let dragging=false,startX=0,startW=340;
+    resizer.addEventListener("mousedown",(e)=>{dragging=true;startX=e.clientX;startW=parseInt(getComputedStyle(appMain).getPropertyValue('--global-width'))||340;document.body.style.cursor="col-resize";e.preventDefault();});
+    window.addEventListener("mousemove",(e)=>{if(!dragging)return;const dx=e.clientX-startX;const w=clamp(startW-dx,220,680);window.MaskProLayout.setGlobalWidth(w);});
     window.addEventListener("mouseup",()=>{dragging=false;document.body.style.cursor="";});
   })();
 
   window.addEventListener("resize",()=>{ requestAnimationFrame(updateStageLayout); });
+  window.addEventListener('maskpro:layout',updateStageLayout);
+  new ResizeObserver(()=>requestAnimationFrame(updateStageLayout)).observe(center);
 
   center.addEventListener("wheel",(e)=>{
     e.preventDefault();
@@ -147,28 +162,11 @@
     applyZoom(newZoom, centerPoint);
   },{passive:false});
 
-  let marchOffset=0, animFrame;
-  function updateMarchingAnts(){
-    marchOffset = (marchOffset+1) % 20;
-    refreshOverlay();
-    if(hasActiveSelection) animFrame=requestAnimationFrame(updateMarchingAnts);
-  }
-  function startAnimation(){ if(!animFrame){animFrame=requestAnimationFrame(updateMarchingAnts);} }
-  function stopAnimation(){ if(animFrame){cancelAnimationFrame(animFrame); animFrame=null;} }
-
   function updateSelectionEdges(){
-    if(!currentSelection) return;
-    selectionEdges.fill(0); hasActiveSelection=false;
-    for(let y=1; y<H-1; y++){ for(let x=1; x<W-1; x++){
-        const i=y*W+x;
-        if(currentSelection[i]>128){
-          hasActiveSelection=true;
-          if(currentSelection[i-1]<128||currentSelection[i+1]<128||currentSelection[i-W]<128||currentSelection[i+W]<128) selectionEdges[i]=255;
-        }
-    }}
-    if(hasActiveSelection) startAnimation(); else stopAnimation();
+    hasActiveSelection = currentSelection?.some(value => value >= 128) || false;
+    outline.setMask(hasActiveSelection ? currentSelection : null);
+    window.MaskProLayout.selection(hasActiveSelection);
   }
-  
   function getCurrentBrushSize() {
       let size = parseInt(brushSize?.value, 10);
       if (shapeCustom.checked && customBrushImg) {
@@ -197,32 +195,62 @@
     }
     ctxO.restore();
   }
-  function drawLassoPreview(){ if(!drawing||tool!=="lasso"||lassoPts.length<2) return; ctxO.save(); ctxO.strokeStyle="#ffcc00"; ctxO.setLineDash([4,3]); ctxO.beginPath(); ctxO.moveTo(lassoPts[0].x,lassoPts[0].y); for(let i=1;i<lassoPts.length;i++) ctxO.lineTo(lassoPts[i].x,lassoPts[i].y); ctxO.stroke(); ctxO.restore(); }
-  function drawPolyPreview(){ if(!polyActive||polyPts.length===0) return; ctxO.save(); ctxO.strokeStyle="#ffd966"; ctxO.setLineDash([3,6]); ctxO.beginPath(); ctxO.moveTo(polyPts[0].x,polyPts[0].y); for(let i=1;i<polyPts.length;i++) ctxO.lineTo(polyPts[i].x,polyPts[i].y); ctxO.lineTo(curX,curY); ctxO.stroke(); ctxO.restore(); }
-  function drawShapePreview(){
-    if(!drawing) return; if(tool!=="ellipse"&&tool!=="rect"&&tool!=="grad") return;
-    ctxO.save(); ctxO.setLineDash([6,4]); ctxO.strokeStyle="#7ad7ff"; ctxO.lineWidth=1.5;
-    if(tool==="ellipse"){ let C=altHeld||ellCenter.checked; let x,y,w,h; if(C){w=Math.abs(curX-startX)*2;h=Math.abs(curY-startY)*2;x=startX-w/2;y=startY-h/2;} else{x=Math.min(startX,curX);y=Math.min(startY,curY);w=Math.abs(curX-startX);h=Math.abs(curY-startY);} if(ctrlHeld){const m=Math.max(w,h);w=h=m;if(C){x=startX-m/2;y=startY-m/2;}else{if(curX<startX)x=startX-m;if(curY<startY)y=startY-m;}} ctxO.beginPath(); if(w>0&&h>0) ctxO.ellipse(x+w/2,y+h/2,w/2,h/2,0,0,Math.PI*2); ctxO.stroke(); }
-    else if(tool==="rect"){ let C=altHeld||rectCenter.checked; let x,y,w,h; if(C){w=Math.abs(curX-startX)*2;h=Math.abs(curY-startY)*2;x=startX-w/2;y=startY-h/2;} else{x=Math.min(startX,curX);y=Math.min(startY,curY);w=Math.abs(curX-startX);h=Math.abs(curY-startY);} if(ctrlHeld){const m=Math.max(w,h); if(C){w=h=m;x=startX-m/2;y=startY-m/2;} else {if(curX<startX)x=startX-m; else x=startX; if(curY<startY)y=startY-m; else y=startY; w=h=m;}} ctxO.strokeRect(x,y,w,h); }
-    else if(tool==="grad"){ ctxO.beginPath(); ctxO.moveTo(startX,startY); ctxO.lineTo(curX,curY); ctxO.stroke(); }
-    ctxO.restore();
+  function nearPolygonStart(x,y){
+    return polyPts.length>=3 && Math.hypot(x-polyPts[0].x,y-polyPts[0].y)*zoom<=9;
+  }
+  function finishPolygon(){
+    const sel=rasterPolygon(polyPts);
+    const feather=Number($('polyFeather').value);
+    if(feather>0) blurBufferInPlace(sel,W,H,feather);
+    if(polyAutofill.checked){pushHistory();applySelection(sel,1,false);}
+    else combineSelection(sel);
+    polyPts.length=0;polyActive=false;refreshOverlay();
+  }
+  function drawSelectionPreview(){
+    let path=null;
+    const snapped=polyActive && !hHeld && nearPolygonStart(curX,curY);
+    if ((drawing && tool==="lasso") || polyActive) {
+      const points=polyActive ? polyPts : lassoPts;
+      path=new Path2D();
+      for (const p of points) path.lineTo(p.x,p.y);
+      if (snapped) path.closePath();
+      else if (polyActive && !hHeld) path.lineTo(curX,curY);
+    } else if (drawing && (tool==="ellipse" || tool==="rect")) {
+      path=shapePath();
+    } else if (drawing && tool==="grad") {
+      path=new Path2D(); path.moveTo(startX,startY); path.lineTo(curX,curY);
+    }
+    outline.draw(path,polyActive ? polyPts[0] : null,snapped ? {x:curX,y:curY} : null);
   }
 
+  function shapePath(){
+    const centered=altHeld || (tool==="rect" ? rectCenter : ellCenter).checked;
+    let w=Math.abs(curX-startX), h=Math.abs(curY-startY);
+    if(ctrlHeld) w=h=Math.max(w,h);
+    const x=centered || curX<startX ? startX-w : startX;
+    const y=centered || curY<startY ? startY-h : startY;
+    if(centered){w*=2; h*=2;}
+    const path=new Path2D(), radius=+$("rectRadius").value;
+    if(tool==="ellipse") path.ellipse(x+w/2,y+h/2,w/2,h/2,0,0,Math.PI*2);
+    else if(radius && w>radius*2 && h>radius*2 && path.roundRect) path.roundRect(x,y,w,h,radius);
+    else path.rect(x,y,w,h);
+    return path;
+  }
   function refreshOverlay(){
     ctxO.clearRect(0,0,W,H); 
     if(!alphaBuf) return;
 
     const isMaskOnly = maskOnlyEl.checked;
-    if (isMaskOnly) {
-        drawBackground(null);
-    } else {
-        drawBackground(originalBackgroundImage);
+    drawSelectionPreview();
+    if (layerEditor) {
+      layerEditor.render(isMaskOnly,zoom,strokeBuffer ? {buffer:strokeBuffer,erase:ERASE} : null);
+      drawBrushGhost();
+      return;
     }
-    
+    drawBackground(isMaskOnly ? null : originalBackgroundImage);
     const id=ctxO.createImageData(W,H), d=id.data;
     const maskOpacity = isMaskOnly ? 1.0 : 0.5;
-
-    for(let i=0;i<alphaBuf.length;i++){ 
+    for(let i=0;i<alphaBuf.length;i++){
       const A=alphaBuf[i];
       if (A > 0) {
         const p=i*4; 
@@ -253,28 +281,22 @@
       }
     }
 
-    if(hasActiveSelection){
-      for(let i=0; i<selectionEdges.length; i++){
-        if(selectionEdges[i]===255){
-          const p=i*4, x=i%W, y=Math.floor(i/W), on=(x+y+marchOffset)%10<5;
-          d[p]=on?255:0; d[p+1]=on?255:0; d[p+2]=on?255:0; d[p+3]=255;
-        }
-      }
-    }
     ctxO.putImageData(id,0,0);
-    drawLassoPreview(); drawPolyPreview(); drawShapePreview(); drawBrushGhost();
+    drawBrushGhost();
   }
-
   function gaussianKernel1D(s){const r=Math.max(1,Math.ceil(s*3)),w=new Float32Array(r*2+1),s2=2*s*s;let sum=0;for(let i=-r,j=0;i<=r;i++,j++){const v=Math.exp(-(i*i)/s2);w[j]=v;sum+=v;}for(let j=0;j<w.length;j++)w[j]/=sum;return{w,r};}
   function blurBufferInPlace(buf,w,h,s){if(!(s>0))return;const {w:ker,r}=gaussianKernel1D(s);const tmp=new Float32Array(w*h);
     for(let y=0;y<h;y++){const row=y*w;for(let x=0;x<w;x++){let acc=0;for(let k=-r;k<=r;k++){const xx=clamp(x+k,0,w-1);acc+=buf[row+xx]*ker[k+r];}tmp[row+x]=acc;}}
     for(let x=0;x<w;x++){for(let y=0;y<h;y++){let acc=0;for(let k=-r;k<=r;k++){const yy=clamp(y+k,0,h-1);acc+=tmp[yy*w+x]*ker[k+r];}buf[y*w+x]=acc|0;}}}
   function applySelection(sel,op01,erase){
+    if(!pixelEditable()) return;
+    layerEditor?.invalidatePixels();
     const opa=clamp(op01,0,1)*255;
     for(let i=0;i<sel.length;i++){ if(sel[i]>0){ const val=(sel[i]/255)*opa; alphaBuf[i]=erase?clamp(alphaBuf[i]-val,0,255):clamp(alphaBuf[i]+val,0,255); } }
   }
 
   async function loadMaskFromCacheIntoEditor({history=false} = {}){
+    layerEditor?.invalidatePixels();
     if(!alphaBuf || !W || !H) return false;
     const mURL=await toBlobURL(`/orion4d_maskpro/static/maskpro_${nodeId}/mask.png?ts=${Date.now()}`);
     const m=new Image(); m.crossOrigin="anonymous";
@@ -306,7 +328,7 @@
       const folders=Array.isArray(j.folders) ? j.folders : [];
       aiModelDir.innerHTML="";
       if(!folders.length){
-        const o=document.createElement("option"); o.value="BiRefNet"; o.textContent="models\BiRefNet"; aiModelDir.appendChild(o);
+        const o=document.createElement("option"); o.value="BiRefNet"; o.textContent="models\\BiRefNet"; aiModelDir.appendChild(o);
       } else {
         for(const item of folders){
           const value=typeof item==="string" ? item : item.value;
@@ -332,8 +354,8 @@
       const models=Array.isArray(j.models) ? j.models : [];
       aiModelFile.innerHTML="";
       if(!models.length){
-        const o=document.createElement("option"); o.value=""; o.textContent="No model found"; aiModelFile.appendChild(o);
-        if(aiStatus) aiStatus.textContent=`No model found in models\${folder}`;
+        const o=document.createElement("option"); o.value=""; message(o,"No model found"); aiModelFile.appendChild(o);
+        message(aiStatus,'No model found');
         return;
       }
       for(const item of models){
@@ -342,7 +364,7 @@
         const o=document.createElement("option"); o.value=value; o.textContent=label; aiModelFile.appendChild(o);
       }
       if(j.default_model && [...aiModelFile.options].some(o=>o.value===j.default_model)) aiModelFile.value=j.default_model;
-      if(aiStatus) aiStatus.textContent=`${models.length} model(s) ready.`;
+      message(aiStatus,'Models ready · {0}',models.length);
     }catch(err){
       aiModelFile.innerHTML='<option value="">Model list error</option>';
       if(aiStatus) aiStatus.textContent=String(err?.message||err);
@@ -350,7 +372,7 @@
   }
 
   async function saveAlphaBufferToCache(){
-    if(!alphaBuf || !W || !H) throw new Error("No mask buffer to save.");
+    if(!alphaBuf || !W || !H) throw new Error(translate("No mask buffer to save."));
     const out=document.createElement("canvas");
     out.width=W; out.height=H;
     const o=out.getContext("2d");
@@ -359,12 +381,12 @@
       d[p]=0; d[p+1]=0; d[p+2]=0; d[p+3]=alphaBuf[i]||0;
     }
     o.putImageData(id,0,0);
-    const maskBlob=await new Promise((res,rej)=> out.toBlob(b=>b?res(b):rej(new Error("toBlob failed")),"image/png"));
+    const maskBlob=await new Promise((res,rej)=> out.toBlob(b=>b?res(b):rej(new Error(translate("PNG encoding failed"))),"image/png"));
     const fd=new FormData();
     fd.append("node_id",String(nodeId));
     fd.append("mask",maskBlob,"mask.png");
     const r=await fetch("/orion4d_maskpro/save",{method:"POST",body:fd});
-    if(!r.ok) throw new Error(`Mask cache save failed: HTTP ${r.status}`);
+    if(!r.ok) throw new Error(translate('Mask cache save failed')+' · HTTP '+r.status);
   }
 
   function mergePreviousMaskIntoCurrent(previousMask){
@@ -378,9 +400,20 @@
     if(changed) refreshOverlay();
     return changed;
   }
-  function rasterPolygon(pts){ const t=document.createElement("canvas");t.width=W;t.height=H; const tc=t.getContext("2d",{willReadFrequently:true}); tc.fillStyle="#fff";tc.beginPath();tc.moveTo(pts[0].x,pts[0].y);for(let i=1;i<pts.length;i++)tc.lineTo(pts[i].x,pts[i].y);tc.closePath();tc.fill(); const d=tc.getImageData(0,0,W,H).data, sel=new Uint8ClampedArray(W*H); for(let i=0,j=0;i<d.length;i+=4,j++) sel[j]=d[i]; return sel; }
-  function rasterEllipseRect(kind,x,y,w,h){ const t=document.createElement("canvas");t.width=W;t.height=H;const tc=t.getContext("2d",{willReadFrequently:true});tc.fillStyle="#fff"; if(kind==="ellipse"){tc.beginPath(); if(w>0&&h>0)tc.ellipse(x+w/2,y+h/2,w/2,h/2,0,0,Math.PI*2);tc.closePath();tc.fill();} else {tc.fillRect(x,y,w,h);} const d=tc.getImageData(0,0,W,H).data, sel=new Uint8ClampedArray(W*H); for(let i=0,j=0;i<d.length;i+=4,j++) sel[j]=d[i]; return sel; }
-  function rasterRectAdvanced(x0,y0,x1,y1,useCenter,constrainSquare,cornerR){ let x,y,w,h; if(useCenter){w=Math.abs(x1-x0)*2;h=Math.abs(y1-y0)*2;x=x0-w/2;y=y0-h/2;} else{x=Math.min(x0,x1);y=Math.min(y0,y1);w=Math.abs(x1-x0);h=Math.abs(y1-y0);} if(constrainSquare){ const m=Math.max(w,h); if(useCenter){w=h=m;x=x0-m/2;y=y0-m/2;} else{ if(x1<x0) x=x0-m; if(y1<y0) y=y0-m; w=h=m; } } const t=document.createElement("canvas");t.width=W;t.height=H;const tc=t.getContext("2d",{willReadFrequently:true});tc.fillStyle="#fff"; if(cornerR>0&&w>cornerR*2&&h>cornerR*2&&tc.roundRect){tc.beginPath();tc.roundRect(x,y,w,h,cornerR);tc.fill();} else tc.fillRect(x,y,w,h); const d=tc.getImageData(0,0,W,H).data, sel=new Uint8ClampedArray(W*H); for(let i=0,j=0;i<d.length;i+=4,j++) sel[j]=d[i]; return sel; }
+  function rasterSelection(path){
+    const t=document.createElement("canvas"); t.width=W; t.height=H;
+    const tc=t.getContext("2d");
+    tc.fill(path);
+    const rgba=tc.getImageData(0,0,W,H).data, sel=new Uint8ClampedArray(W*H);
+    for(let i=0;i<sel.length;i++) sel[i]=rgba[4*i+3];
+    return sel;
+  }
+  function rasterPolygon(points){
+    const path=new Path2D();
+    for(const p of points) path.lineTo(p.x,p.y);
+    path.closePath();
+    return rasterSelection(path);
+  }
   function rasterGradientLinear(x0,y0,x1,y1){ const t=document.createElement("canvas");t.width=W;t.height=H;const tc=t.getContext("2d",{willReadFrequently:true}); const g=tc.createLinearGradient(x0,y0,x1,y1); g.addColorStop(0,"#fff"); g.addColorStop(1,"#000"); tc.fillStyle=g; tc.fillRect(0,0,W,H); const d=tc.getImageData(0,0,W,H).data, out=new Uint8ClampedArray(W*H); for(let i=0,j=0;i<d.length;i+=4,j++) out[j]=d[i]; return out; }
   function rasterGradientRadial(x0,y0,x1,y1){ const r=Math.max(1,Math.hypot(x1-x0,y1-y0)); const t=document.createElement("canvas");t.width=W;t.height=H;const tc=t.getContext("2d",{willReadFrequently:true}); const g=tc.createRadialGradient(x0,y0,0,x0,y0,r); g.addColorStop(0,"#fff"); g.addColorStop(1,"#000"); tc.fillStyle=g; tc.fillRect(0,0,W,H); const d=tc.getImageData(0,0,W,H).data, out=new Uint8ClampedArray(W*H); for(let i=0,j=0;i<d.length;i+=4,j++) out[j]=d[i]; return out; }
   
@@ -390,45 +423,64 @@
   function stampCustom(ix,iy){ if(!strokeBuffer){ return; } if(!customBrushImg){ stampCircle(ix,iy); return; } const size=getCurrentBrushSize(), scale=size/Math.max(customBrushImg.width,customBrushImg.height); const bw=Math.max(1,Math.round(customBrushImg.width*scale)), bh=Math.max(1,Math.round(customBrushImg.height*scale)), rot=(parseFloat(customRot?.value)||0)*Math.PI/180; const pw=Math.ceil(Math.hypot(bw,bh)), ph=pw; const p=document.createElement("canvas"); p.width=pw; p.height=ph; const pc=p.getContext("2d",{willReadFrequently:true}); pc.translate(pw/2,ph/2); pc.rotate(rot); pc.drawImage(customBrushImg,-bw/2,-bh/2,bw,bh); const t=document.createElement("canvas"); t.width=bw; t.height=bh; const tc=t.getContext("2d",{willReadFrequently:true}); const sx=(pw-bw)/2, sy=(ph-bh)/2; tc.drawImage(p,-sx,-sy); const d=tc.getImageData(0,0,bw,bh).data, maxA=clamp((parseInt(brushOpacity?.value,10)||100)/100,0,1)*STROKE_MAX_OPACITY; for(let y=0;y<bh;y++){ const yy=Math.round(iy-bh/2+y); if(yy<0||yy>=H) continue; for(let x=0;x<bw;x++){ const xx=Math.round(ix-bw/2+x); if(xx<0||xx>=W) continue; const dp=(y*bw+x)*4; const r=d[dp], g=d[dp+1], b=d[dp+2], a=d[dp+3]/255, lum=(r+g+b)/(3*255), weight=(1-lum)*a; if(weight<=0) continue; const add=maxA*weight, k=yy*W+xx; strokeBuffer[k]=Math.max(strokeBuffer[k],add); } } }
   function brushMove(ix,iy){ const smoothing=(parseInt(brushSmooth?.value,10)||0)/100; if(lastX==null){lastX=ix;lastY=iy;} const smx=lerp(lastX,ix,1-smoothing), smy=lerp(lastY,iy,1-smoothing); const spacing=(parseInt(brushSpacing?.value,10)||1)/100; const step=Math.max(1, getCurrentBrushSize() * spacing); const d=Math.hypot(smx-lastX,smy-lastY), nx=(smx-lastX)/d||0, ny=(smy-lastY)/d||0; const useRound=brushShapeRound.checked, useSquare=shapeSquare.checked, useCustom=shapeCustom.checked; for(let t=0;t<=d;t+=step){ const sx=lastX+nx*t, sy=lastY+ny*t; if(useCustom) stampCustom(sx,sy); else if(useSquare) stampSquare(sx,sy); else stampCircle(sx,sy); } lastX=smx; lastY=smy; }
 
+  let beforeTransform='brush';
   function forceTool(name) {
+    if(drawing || panning || aiBusy || layerEditor?.busy()) return;
+    if(name==='transform' && tool!==name)beforeTransform=tool;
+    if(name!==tool)layerEditor?.toolChanged(name);
     tool = name;
-    qsa(".tool", toolPalette).forEach(el => {
-      if(el.id!=="eraseToggle" && el.id!=="toolboxBtn") {
-        el.classList.toggle("active", el.dataset.tool === tool);
-      }
-    });
-    qsa(".toolcfg", rightbar).forEach(el => el.style.display = el.dataset.toolcfg === tool ? "block" : "none");
+    window.MaskProLayout.setTool(tool);
+    center.classList.toggle('is-hand',hHeld || tool==='hand');
+    message(statusEl,'');
     if(tool === "hand") canOv.style.cursor = "grab";
+    else if(tool==='pen' && layerEditor)canOv.style.cursor=layerEditor.vectorCursor('pen');
     else if(tool === "zoom") canOv.style.cursor = altHeld ? "zoom-out" : "zoom-in";
     else if(tool) canOv.style.cursor = "crosshair";
     else canOv.style.cursor = "default";
-    polyActive = false; polyPts.length = 0;
+    if(tool!=='poly'){polyActive = false; polyPts.length = 0;}
     refreshOverlay();
   }
-  function setTool(name){ if (tool === name) forceTool(null); else forceTool(name); }
-  qsa(".tool",toolPalette).forEach(el=>{ if(el.id!=="eraseToggle"&&el.id!=="toolboxBtn") el.addEventListener("click",()=> setTool(el.dataset.tool)); });
-  function toggleErase(){ERASE=!ERASE; setEraseUI();}
-  eraseToggleBtn.addEventListener("click",toggleErase);
+  function setTool(name){forceTool(name);}
+  qsa('[data-tool]',toolPalette).forEach(el=>{
+    el.addEventListener('click',e=>{if(e.detail!==2){window.MaskProLayout.beginToolClick(el.dataset.tool);forceTool(el.dataset.tool==='lasso' ? $('lassoMode').value : el.dataset.tool);}});
+    el.addEventListener('dblclick',e=>{e.preventDefault();if(!drawing&&!aiBusy&&!layerEditor?.busy())window.MaskProLayout.toggleSpecs(tool);});
+  });
+  qsa('[data-path-mode]').forEach(el=>el.addEventListener('click',()=>forceTool(el.dataset.pathMode)));
+  function toggleErase(){if(tool!=='brush')return;ERASE=!ERASE;setEraseUI();refreshOverlay();}
+  eraseToggleBtn.addEventListener('click',()=>{ERASE=true;setEraseUI();forceTool('brush');});
+  $('brushPaint').addEventListener('click',()=>{ERASE=false;setEraseUI();forceTool('brush');});
+  $('lassoMode').addEventListener('change',()=>forceTool($('lassoMode').value));
+  $('handFit').onclick=fitToViewport;$('handActual').onclick=()=>applyZoom(1);$('handCenter').onclick=centerTopView;
+  $('navFit').onclick=fitToViewport;
+  $('navActual').onclick=()=>applyZoom(1);
+  $('navIn').onclick=()=>applyZoom(zoom*1.25);
+  $('navOut').onclick=()=>applyZoom(zoom/1.25);
+  $('navMap').addEventListener('wheel',e=>{
+    e.preventDefault();applyZoom(zoom*(e.deltaY>0 ? .9 : 1/.9));
+  },{passive:false});
 
   [brushShapeRound,shapeSquare,shapeCustom].forEach(r=>{r.addEventListener("change",()=>{ const on=shapeCustom.checked; customRow.style.display=customRow2.style.display=customRow3.style.display=customRowPicker.style.display=on?"flex":"none"; refreshOverlay();});});
-  async function listBrushes(){ let items=[]; try{ const r=await fetch(`/orion4d_maskpro/list_brushes?ts=${Date.now()}`,{cache:"no-store"}); if(r.ok){ const j=await r.json(); if(j && Array.isArray(j.files)) items=j.files; } }catch{} customList.innerHTML=""; if(!items.length){ const o=document.createElement("option"); o.value=""; o.textContent="(no listing)"; customList.appendChild(o); } else { for(const f of items){ const o=document.createElement("option"); o.value=f; o.textContent=f; customList.appendChild(o); } } }
+  async function listBrushes(){ let items=[]; try{ const r=await fetch(`/orion4d_maskpro/list_brushes?ts=${Date.now()}`,{cache:"no-store"}); if(r.ok){ const j=await r.json(); if(j && Array.isArray(j.files)) items=j.files; } }catch{} customList.innerHTML=""; if(!items.length){ const o=document.createElement("option"); o.value=""; message(o,"No brushes"); customList.appendChild(o); } else { for(const f of items){ const o=document.createElement("option"); o.value=f; o.textContent=f; customList.appendChild(o); } } }
   reloadBrush.addEventListener("click", listBrushes); customList.addEventListener("change",()=> customName.value=customList.value);
-  async function loadCustomBrushByName(name){ const url=`${BRUSH_BASE}${encodeURIComponent(name)}`, blobURL=await toBlobURL(url); const img=new Image(); img.crossOrigin="anonymous"; await new Promise((res,rej)=>{ img.onload=res; img.onerror=rej; img.src=blobURL; }); customBrushImg=img; statusEl.textContent=`Custom brush loaded (${img.naturalWidth||img.width}×${img.naturalHeight||img.height})`; refreshOverlay(); }
-  loadBrush.addEventListener("click", async ()=>{ if(!customName.value) return; try{ await loadCustomBrushByName(customName.value); }catch{ statusEl.textContent="Failed to load custom brush."; } });
+  async function loadCustomBrushByName(name){ const url=`${BRUSH_BASE}${encodeURIComponent(name)}`, blobURL=await toBlobURL(url); const img=new Image(); img.crossOrigin="anonymous"; await new Promise((res,rej)=>{ img.onload=res; img.onerror=rej; img.src=blobURL; }); customBrushImg=img; message(statusEl,"Custom brush loaded · {0}",(img.naturalWidth||img.width)+"×"+(img.naturalHeight||img.height)); refreshOverlay(); }
+  loadBrush.addEventListener("click", async ()=>{ if(!customName.value) return; try{ await loadCustomBrushByName(customName.value); }catch{ message(statusEl,"Failed to load custom brush."); } });
   function openBrushPicker(){ gridWrap.innerHTML = ""; gridModal.style.display = "flex"; fillBrushGrid(); }
   async function fillBrushGrid(){ try{ const r=await fetch(`/orion4d_maskpro/list_brushes?ts=${Date.now()}`,{cache:"no-store"}); const j=r.ok?await r.json():{files:[]}; const files=j.files||[]; gridWrap.innerHTML=""; files.forEach(f=>{ const card=document.createElement("button"); card.className="btn"; card.style.cssText="padding:6px;display:flex;flex-direction:column;gap:6px;align-items:center;justify-content:center;background:#1a1f26;border-color:#232a34"; const img=new Image(); img.src=`${BRUSH_BASE}${encodeURIComponent(f)}?ts=${Date.now()}`; img.width=96; img.height=96; img.style.objectFit="contain"; img.style.background="#ffffff"; img.loading="lazy"; const cap=document.createElement("div"); cap.textContent=f; cap.style.maxWidth="110px"; cap.style.whiteSpace="nowrap"; cap.style.overflow="hidden"; cap.style.textOverflow="ellipsis"; cap.className="muted"; card.appendChild(img); card.appendChild(cap); card.addEventListener("click", async()=>{ customName.value=f; gridModal.style.display="none"; try{ await loadCustomBrushByName(f); shapeCustom.checked=true; customRow.style.display=customRow2.style.display=customRow3.style.display=customRowPicker.style.display="flex"; forceTool("brush"); } catch{ statusEl.textContent="Failed to load brush."; } }); gridWrap.appendChild(card); }); }catch{} }
   openBrushGrid?.addEventListener("click", openBrushPicker); gridRefresh?.addEventListener("click", fillBrushGrid); gridClose?.addEventListener("click", ()=> gridModal.style.display="none"); gridModal?.addEventListener("click",(e)=>{ if(e.target===gridModal) gridModal.style.display="none"; });
-  (function(){ const panel=$('globalTools'); function setToolboxUI(on){ toolboxBtn.classList.toggle('on',!!on); if(panel){ panel.open=!!on; } } setToolboxUI(panel?.open!==false); toolboxBtn.addEventListener("click", ()=> setToolboxUI(!(panel?.open))); window.addEventListener("keydown",(e)=>{ if(e.key.toLowerCase()==='t' && e.target.tagName!=="INPUT"){ setToolboxUI(!(panel?.open)); }}); })();
+  toolboxBtn.addEventListener('click',()=>window.MaskProLayout.toggleGlobal());
 
   function onMove(e){
+    if(trackingMove && e.currentTarget===center) return;
     const [ix,iy]=screenToImage(e.clientX,e.clientY);
-    let insideSel = hasActiveSelection && currentSelection[Math.floor(iy)*W+Math.floor(ix)] > 128;
+    const insideSel = hasActiveSelection && currentSelection[Math.floor(iy)*W+Math.floor(ix)] >= 128;
     
     if (panning) {
       center.scrollLeft=panStart.sl-(e.clientX-panStart.x);
       center.scrollTop=panStart.st-(e.clientY-panStart.y);
       return;
     }
+    if(hHeld && !drawing && !layerEditor?.busy())return;
+    if(layerEditor?.moveVector(e,ix,iy)) return;
 
     if ((qHeld && insideSel) || (e.buttons === 2 && insideSel && !tool)) canOv.style.cursor="move";
     else if(hHeld || tool === "hand") canOv.style.cursor="grab";
@@ -450,28 +502,33 @@
       updateSelectionEdges();
     }
     else if(tool==="brush"&&drawing){brushMove(clamp(ix,0,W-1),clamp(iy,0,H-1));}
-    else if(tool==="lasso"&&drawing){ const last=lassoPts.at(-1); const lx=clamp(ix,0,W-1), ly=clamp(iy,0,H-1); if(!last||Math.hypot(lx-last.x,ly-last.y)>1.2) lassoPts.push({x:lx,y:ly});}
+    else if(tool==="lasso"&&drawing){ const last=lassoPts.at(-1); const lx=clamp(ix,0,W), ly=clamp(iy,0,H); if(!last||Math.hypot(lx-last.x,ly-last.y)*zoom>1.2) lassoPts.push({x:lx,y:ly});}
     else if(tool==="poly"&&polyActive){curX=ix;curY=iy;}
     else if((tool==="ellipse"||tool==="rect"||tool==="grad")&&drawing){curX=ix;curY=iy;}
     
-    requestAnimationFrame(refreshOverlay);
+    if(tool==="brush") requestAnimationFrame(refreshOverlay);
+    else if(drawing || polyActive || movingSelection) drawSelectionPreview();
   }
   function startPointer(e){
+    if(!alphaBuf || aiBusy || (e.target!==canOv && !hHeld && !['hand','transform'].includes(tool))) return;
     if (panning || movingSelection || drawing) return;
     if(e.button===1)return;
 
     const [ix,iy]=screenToImage(e.clientX,e.clientY);
-    let insideSel = hasActiveSelection && currentSelection[Math.floor(iy)*W+Math.floor(ix)] > 128;
+    const insideSel = hasActiveSelection && currentSelection[Math.floor(iy)*W+Math.floor(ix)] >= 128;
     
     if (hHeld || tool === "hand") {
-      panning=true; canOv.style.cursor="grabbing"; panStart={x:e.clientX,y:e.clientY,sl:center.scrollLeft,st:center.scrollTop};
+      e.preventDefault();
+      panning=true;center.classList.add('is-panning');
+      center.setPointerCapture(e.pointerId);
+      panStart={x:e.clientX,y:e.clientY,sl:center.scrollLeft,st:center.scrollTop};
+    } else if(layerEditor?.startVector(e,tool==='transform'?ix:clamp(ix,0,W),tool==='transform'?iy:clamp(iy,0,H))) {
+      e.preventDefault(); canOv.setPointerCapture?.(e.pointerId);
+      trackingMove=true; window.addEventListener("pointermove",onMove,{passive:false}); return;
     } else if(e.button===2){
       e.preventDefault();
-      if(tool==="poly"&&polyActive&&polyPts.length>=2){
-        let sel=rasterPolygon(polyPts);
-        const sig=parseFloat(qs("#polyFeather").value)||0; if(sig>0) blurBufferInPlace(sel,W,H,sig);
-        if(polyAutofill.checked){ pushHistory(); applySelection(sel,1.0,ERASE); } else { combineSelection(sel); }
-        polyPts.length=0; polyActive=false;
+      if(tool==="poly"&&polyActive&&polyPts.length>=3){
+        finishPolygon();
       } else if (insideSel) {
         movingSelection = true;
         moveSelStart = {x:ix, y:iy};
@@ -480,18 +537,28 @@
       if(qHeld && insideSel){
         movingSelection = true;
         moveSelStart = {x:ix, y:iy};
-      } else if(hasActiveSelection && !shiftHeld && !insideSel) {
-        clearSelectionBtn.click();
       } else if(tool==="zoom"){
         const rect = center.getBoundingClientRect();
         const centerPoint = { x: e.clientX - rect.left, y: e.clientY - rect.top, scrollX: center.scrollLeft, scrollY: center.scrollTop };
         const newZoom = zoom * (altHeld ? 0.8 : 1.25);
         applyZoom(newZoom, centerPoint);
       } else if(tool){
+        if(!pixelEditable()) return;
+        if(tool!=='grad' && hasActiveSelection && !insideSel && !addSelection() && !polyActive){
+          clearSelectionBtn.click();
+          // A click deselects. A drag can start a replacement in the same gesture.
+          if(!['lasso','ellipse','rect'].includes(tool) || $(selectionPrefixes[tool]+'Autofill').checked) return;
+        }
         cursorX=ix;cursorY=iy;
         if(tool==="brush"){pushHistory();drawing=true;strokeBuffer=new Uint8ClampedArray(W*H);lastX=null;lastY=null;brushMove(clamp(ix,0,W-1),clamp(iy,0,H-1));}
-        else if(tool==="lasso"){drawing=true;lassoPts.length=0;lassoPts.push({x:clamp(ix,0,W-1),y:clamp(iy,0,H-1)});refreshOverlay();}
-        else if(tool==="poly"){ if(!polyActive){polyActive=true;polyPts.length=0;} polyPts.push({x:ix,y:iy}); curX=ix;curY=iy;refreshOverlay();}
+        else if(tool==="lasso"){drawing=true;lassoPts.length=0;lassoPts.push({x:clamp(ix,0,W),y:clamp(iy,0,H)});refreshOverlay();}
+        else if(tool==="poly"){
+          if(polyActive && nearPolygonStart(ix,iy))finishPolygon();
+          else {
+            polyActive=true;polyPts.push({x:ix,y:iy});curX=ix;curY=iy;
+            drawSelectionPreview();
+          }
+        }
         else if(tool==="ellipse"||tool==="rect"||tool==="grad"){drawing=true;startX=curX=ix;startY=curY=iy;refreshOverlay();}
         else if(tool==="wand"){ pushHistory(); handleWandClick(ix,iy); }
       }
@@ -499,18 +566,34 @@
     trackingMove=true; window.addEventListener("pointermove",onMove,{passive:false});
   }
   function combineSelection(newSel){
-    if(!shiftHeld){
+    if(!addSelection()){
       currentSelection.fill(0);
     }
-    if((shiftHeld && ERASE) || (shiftHeld && ctrlHeld)) { // Subtract
+    if(shiftHeld && ctrlHeld) { // Subtract
       for(let i=0; i<currentSelection.length; i++) currentSelection[i] = clamp(currentSelection[i] - newSel[i], 0, 255);
     } else { // Add or new
-      for(let i=0; i<currentSelection.length; i++) currentSelection[i] = clamp(currentSelection[i] + newSel[i], 0, 255);
+      for(let i=0; i<currentSelection.length; i++) currentSelection[i] = Math.max(currentSelection[i],newSel[i]);
     }
     updateSelectionEdges();
   }
+  function stopTracking(){
+    panning=false;
+    center.classList.remove('is-panning');
+    trackingMove=false;
+    window.removeEventListener('pointermove',onMove);
+  }
+  window.addEventListener('pointercancel',()=>{
+    layerEditor?.cancelTransform();
+    stopTracking();
+  });
   window.addEventListener("pointerup",(e)=>{
+    if(panning){stopTracking();onMove(e);return;}
+    if(layerEditor?.endVector()) {
+      if(trackingMove){trackingMove=false;window.removeEventListener('pointermove',onMove);}
+      return;
+    }
     if(tool==="brush" && drawing && strokeBuffer){
+      layerEditor?.invalidatePixels();
       for(let i=0; i < alphaBuf.length; i++){
         if (strokeBuffer[i] > 0) {
             const strokeAlpha = strokeBuffer[i] / STROKE_MAX_OPACITY;
@@ -522,7 +605,6 @@
         }
       } strokeBuffer = null;
     }
-    if(panning){panning=false;onMove(e);}
     if(movingSelection){movingSelection=false;}
     if(!drawing) {
       if(trackingMove){trackingMove=false; window.removeEventListener("pointermove",onMove,{passive:false});}
@@ -533,22 +615,21 @@
     if(tool==="lasso"&&lassoPts.length>=3){
       sel=rasterPolygon(lassoPts);
       const sig=parseFloat(qs("#lassoFeather").value)||0; if(sig>0) blurBufferInPlace(sel,W,H,sig);
-      if(lassoAutofill.checked){ pushHistory(); applySelection(sel,1.0,ERASE); } else { combineSelection(sel); }
+      if(lassoAutofill.checked){ pushHistory(); applySelection(sel,1.0,false); } else { combineSelection(sel); }
       lassoPts.length=0;
     } else if(tool==="ellipse"||tool==="rect"){
-      let x,y,w,h; const isRect=tool==="rect";
-      const useCenter=altHeld||(isRect?rectCenter.checked:ellCenter.checked);
-      if(useCenter){w=Math.abs(curX-startX)*2;h=Math.abs(curY-startY)*2;x=startX-w/2;y=startY-h/2;}
-      else{x=Math.min(startX,curX);y=Math.min(startY,curY);w=Math.abs(curX-startX);h=Math.abs(curY-startY);}
-      if(ctrlHeld){const m=Math.max(w,h);w=h=m;if(useCenter){x=startX-m/2;y=startY-m/2;}else{if(curX<startX)x=startX-m;if(curY<startY)y=startY-m;}}
-      sel=isRect?rasterRectAdvanced(startX,startY,curX,curY,useCenter,ctrlHeld,parseInt(qs("#rectRadius").value,10)||0):rasterEllipseRect("ellipse",x,y,w,h);
+      const isRect=tool==="rect";
+      sel=rasterSelection(shapePath());
       const featherEl=isRect?qs("#rectFeather"):qs("#ellFeather"); const autofillEl=isRect?rectAutofill:ellAutofill;
       const sig=parseFloat(featherEl.value)||0; if(sig>0) blurBufferInPlace(sel,W,H,sig);
-      if(autofillEl.checked){ pushHistory(); applySelection(sel,1.0,ERASE); } else { combineSelection(sel); }
+      if(autofillEl.checked){ pushHistory(); applySelection(sel,1.0,false); } else { combineSelection(sel); }
     } else if(tool==="grad"){
       pushHistory();
       sel=gradRadial.checked?rasterGradientRadial(startX,startY,curX,curY):rasterGradientLinear(startX,startY,curX,curY);
-      const opa=(parseInt(qs("#gradOpacity").value,10)||100)/100; applySelection(sel,opa,ERASE);
+      if(hasActiveSelection){
+        for(let i=0;i<sel.length;i++)sel[i]=sel[i]*currentSelection[i]/255;
+      }
+      const opa=(parseInt(qs("#gradOpacity").value,10)||100)/100; applySelection(sel,opa,false);
     }
     polyActive=false; refreshOverlay();
     if(trackingMove){trackingMove=false; window.removeEventListener("pointermove",onMove,{passive:false});}
@@ -569,50 +650,95 @@
   }
   function handleWandClick(ix,iy){ const tol=parseInt(qs("#wandTol").value,10)||0, k=parseInt(qs("#wandAvg").value,10)||3; const sel=floodFrom(ix,iy,tol,k); applySelection(sel,1.0,wandSub.checked); refreshOverlay(); }
 
+  function temporaryHand(on){
+    if(hHeld===on)return;
+    hHeld=on;
+    center.classList.toggle('is-hand',on||tool==='hand');
+    window.MaskProLayout.temporaryHand(on);
+    if(polyActive)drawSelectionPreview();
+    if(!on && !panning)layerEditor?.modifiers({ctrlKey:ctrlHeld,altKey:altHeld,shiftKey:shiftHeld});
+  }
+  window.addEventListener('blur',()=>{
+    ctrlHeld=altHeld=shiftHeld=qHeld=false;
+    if(panning || layerEditor?.transforming()){layerEditor?.cancelTransform();stopTracking();}
+    temporaryHand(false);
+  });
   window.addEventListener("keydown",(e)=>{
-    if (e.repeat) return;
+    if(e.target.matches('input[type="number"],input[type="text"],input:not([type]),textarea,[contenteditable="true"]')) return;
+    if(aiBusy) return;
+    if(e.code==='Space'){
+      e.preventDefault();
+      if(!drawing && !layerEditor?.busy())temporaryHand(true);
+      return;
+    }
+    if((e.ctrlKey || e.metaKey) && e.key.toLowerCase()==='d'){
+      e.preventDefault();
+      if(!drawing && !layerEditor?.busy()){
+        polyActive=false;polyPts.length=0;movingSelection=false;
+        clearSelectionBtn.click();layerEditor?.deselect();
+      }
+      return;
+    }
+    if(e.repeat || hHeld)return;
+    if(e.key==='Enter' && tool==='transform'){
+      e.preventDefault();
+      if(layerEditor?.transforming()){layerEditor.endVector();stopTracking();}
+      forceTool(beforeTransform);
+      return;
+    }
+    if(e.key.toLowerCase()==='h' && !e.ctrlKey && !e.metaKey && !e.altKey){
+      e.preventDefault();setTool('hand');return;
+    }
     ctrlHeld=e.ctrlKey; altHeld=e.altKey; shiftHeld=e.shiftKey;
+    if(['Control','Meta','Alt','Shift'].includes(e.key))layerEditor?.modifiers(e);
     const k=e.key.toLowerCase();
     if(k==="q") qHeld=true;
-    if(k==="h"){ 
-      if (!hHeld) {
-        hHeld = true;
-        toolBeforePan = tool;
-        forceTool('hand');
-      }
-      e.preventDefault(); 
-    }
     if(tool==="zoom" && altHeld) canOv.style.cursor="zoom-out";
-    if(e.target.tagName==="INPUT"||e.target.tagName==="SELECT")return;
-    if(ctrlHeld&&(k==="z")){e.preventDefault();undo();return;}
+    if(e.target.tagName==="SELECT")return;
+    if(ctrlHeld&&(k==="z")&&!shiftHeld){e.preventDefault();undo();return;}
     if(ctrlHeld&&(k==="y"||(shiftHeld&&k==="z"))){e.preventDefault();redo();return;}
-    if(e.key==="Escape"){ clearSelectionBtn.click(); if(tool==="poly"&&polyActive){ polyPts.length=0; polyActive=false; refreshOverlay(); } return; }
+    if(layerEditor?.key(e)){e.preventDefault();return;}
+    if(ctrlHeld || e.metaKey) return;
+    if(k==='t'){e.preventDefault();window.MaskProLayout.toggleGlobal();return;}
+    if(e.key==="Escape"){
+      if(polyActive || (tool==="lasso" && drawing)){
+        polyPts.length=lassoPts.length=0;
+        polyActive=drawing=false;
+        drawSelectionPreview();
+      } else clearSelectionBtn.click();
+      return;
+    }
     if(k==="a"){fillSelectionBtn.click();}
-    if("blkesgwhz".includes(k) && !hHeld){ e.preventDefault(); setTool({b:'brush',l:'lasso',k:'poly',e:'ellipse',s:'rect',g:'grad',w:'wand',h:'hand',z:'zoom'}[k]); }
+    if("blkesgwz".includes(k)){ e.preventDefault(); setTool({b:'brush',l:'lasso',k:'poly',e:'ellipse',s:'rect',g:'grad',w:'wand',z:'zoom'}[k]); }
     if(k==="m"){maskOnlyEl.checked=!maskOnlyEl.checked; refreshOverlay();}
     if(k==="x"){toggleErase();}
-    if(k==="c"){pushHistory(); alphaBuf.fill(0); refreshOverlay();}
-    if(k==="i"){pushHistory(); for(let i=0;i<alphaBuf.length;i++) alphaBuf[i]=255-alphaBuf[i]; refreshOverlay();}
+    if(k==="c"){clearBtn.click();}
+    if(k==="i"){invertBtn.click();}
   });
   window.addEventListener("keyup",(e)=>{
+    if(e.code==='Space'){temporaryHand(false);return;}
     ctrlHeld=e.ctrlKey; altHeld=e.altKey; shiftHeld=e.shiftKey;
+    if(['Control','Meta','Alt','Shift'].includes(e.key))layerEditor?.modifiers(e);
     if(e.key.toLowerCase()==="q") qHeld=false;
-    if(e.key.toLowerCase()==="h"){
-      hHeld = false;
-      if (toolBeforePan !== null) {
-        forceTool(toolBeforePan);
-        toolBeforePan = null;
-      }
-      onMove(e);
-    }
     if(tool==="zoom" && !altHeld) canOv.style.cursor="zoom-in";
   });
 
-  zoomEl.addEventListener("input",()=>applyZoom(parseInt(zoomEl.value,10)/100));
+  zoomSlider.addEventListener("input",()=>{
+    const z=minZoom*(maxZoom/minZoom)**(zoomSlider.value/zoomSlider.max);
+    applyZoom(Math.round(z*100)/100);
+  });
+  zoomEl.addEventListener("change",()=>applyZoom(zoomEl.value ? +zoomEl.value/100 : zoom));
+  zoomEl.addEventListener("keydown",e=>{
+    if(e.key==="Escape") zoomEl.value=Math.round(zoom*100);
+    if(e.key==="Enter" || e.key==="Escape") zoomEl.blur();
+  });
   maskOnlyEl.addEventListener("change",refreshOverlay);
+  [clearBtn,invertBtn,fillSelectionBtn,applyBlurBtn,applySmoothBtn,applyDilateBtn,applyErodeBtn,applyImgThresholdBtn,applyMaskThresholdBtn,aiApply].forEach(button=>{
+    button?.addEventListener('click',e=>{if(!alphaBuf || drawing || layerEditor?.busy() || !pixelEditable()){e.preventDefault();e.stopImmediatePropagation();}else layerEditor?.invalidatePixels();},true);
+  });
   clearBtn.addEventListener("click",()=>{pushHistory(); alphaBuf.fill(0); refreshOverlay();});
   clearSelectionBtn.addEventListener("click",()=>{ if(currentSelection) currentSelection.fill(0); updateSelectionEdges(); refreshOverlay(); });
-  fillSelectionBtn.addEventListener("click", () => { if(!hasActiveSelection) return; pushHistory(); applySelection(currentSelection, 1.0, ERASE); refreshOverlay(); });
+  fillSelectionBtn.addEventListener("click", () => { if(!hasActiveSelection) return; pushHistory(); applySelection(currentSelection, 1.0, false); refreshOverlay(); });
   invertBtn.addEventListener("click",()=>{pushHistory(); for(let i=0;i<alphaBuf.length;i++) alphaBuf[i]=255-alphaBuf[i]; refreshOverlay();});
   
   function morphology(buf,w,h,rad,isDilate){
@@ -642,16 +768,20 @@
   });
   aiModelDir?.addEventListener("change", populateAIModels);
   aiApply?.addEventListener("click", async ()=>{
+    if(!pixelEditable()) return;
+    aiBusy=true;
     try{
       const folder=aiModelDir?.value || "BiRefNet";
       const model=aiModelFile?.value || "";
       const keepCurrentMask=!!aiKeepCurrentMask?.checked;
       const previousMask=(keepCurrentMask && alphaBuf) ? new Uint8ClampedArray(alphaBuf) : null;
-      if(!model) throw new Error("No AI model selected.");
+      if(!model) throw new Error(translate("No AI model selected."));
       const label=aiModelFile?.selectedOptions?.[0]?.textContent || model;
-      const msg=`AI cutout with ${label}${keepCurrentMask ? " (merge current mask)" : ""}…`;
-      statusEl.textContent=msg; if(aiStatus) aiStatus.textContent=msg;
-
+      const report=(action,modelName)=>{
+        const msg=translate(action)+' · '+modelName+(keepCurrentMask?' · '+translate('Merge with current mask'):'');
+        message(statusEl,msg);message(aiStatus,msg);
+      };
+      report('AI cutout in progress',label);
       // Important: the server can only merge with what is already in mask.png.
       // Save the live editor mask first, otherwise unsaved brush/shape edits would be replaced.
       if(keepCurrentMask && previousMask){
@@ -676,24 +806,51 @@
         if(changed) await saveAlphaBufferToCache();
       }
 
-      const done=`AI cutout done: ${j.model || label}${keepCurrentMask ? " (merged with current mask)" : ""}.`;
-      statusEl.textContent=done; if(aiStatus) aiStatus.textContent=done;
+      report('AI cutout complete',j.model||label);
     }catch(err){
       const msg=String(err?.message||err);
-      statusEl.textContent=msg; if(aiStatus) aiStatus.textContent=msg;
+      message(statusEl,msg);message(aiStatus,msg);
+    }finally{
+      aiBusy=false;layerEditor?.changed();
     }
   });
 
-  exportBtn.addEventListener("click",()=>{ const out=document.createElement("canvas"); out.width=W; out.height=H; const o=out.getContext("2d"); const id=o.createImageData(W,H), d=id.data; for(let i=0,p=0;i<W*H;i++,p+=4){const g=alphaBuf[i]||0; d[p]=g; d[p+1]=g; d[p+2]=g; d[p+3]=255;} o.putImageData(id,0,0); out.toBlob(b=>{const a=document.createElement("a"); a.href=URL.createObjectURL(b); a.download="mask.png"; a.click(); URL.revokeObjectURL(a.href);},"image/png"); });
-  saveBtn.addEventListener("click", async ()=>{ try{ const out=document.createElement("canvas"); out.width=W; out.height=H; const o=out.getContext("2d"); const id=o.createImageData(W,H), d=id.data; for(let i=0,p=0;i<W*H;i++,p+=4){d[p]=0; d[p+1]=0; d[p+2]=0; d[p+3]=alphaBuf[i]||0;} o.putImageData(id,0,0); const maskBlob=await new Promise((res,rej)=> out.toBlob(b=>b?res(b):rej(new Error("toBlob failed")),"image/png")); const fd=new FormData(); fd.append("node_id",String(nodeId)); fd.append("mask",maskBlob,"mask.png"); const r=await fetch("/orion4d_maskpro/save",{method:"POST",body:fd}); if(!r.ok) throw new Error(`Save failed: HTTP ${r.status}`); window.opener?.postMessage({type:"maskpro:saved",nodeId},location.origin); window.close(); }catch(err){ statusEl.textContent=String(err?.message||err); } });
+  function maskCanvas(buffer,asAlpha){
+    const out=document.createElement('canvas');out.width=W;out.height=H;
+    const context=out.getContext('2d'),image=context.createImageData(W,H),d=image.data;
+    for(let i=0,p=0;i<W*H;i++,p+=4){const g=buffer[i];d[p]=d[p+1]=d[p+2]=asAlpha?0:g;d[p+3]=asAlpha?g:255;}
+    context.putImageData(image,0,0);return out;
+  }
+  function readyToExport(){
+    if(!alphaBuf || aiBusy || drawing || layerEditor?.busy()){message(statusEl,'Finish the current action before saving.');return false;}return true;
+  }
+  exportBtn.addEventListener('click',()=>{
+    if(!readyToExport()) return;
+    maskCanvas(visibleMask(),false).toBlob(blob=>{if(!blob)return;const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='mask.png';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);},'image/png');
+  });
+  saveBtn.addEventListener('click',async()=>{
+    if(!readyToExport()) return;
+    aiBusy=true;saveBtn.disabled=true;
+    try{
+      const out=maskCanvas(visibleMask(),true),project=layerEditor?.serialize();
+      const blob=await new Promise((resolve,reject)=>out.toBlob(b=>b?resolve(b):reject(new Error(translate('PNG encoding failed'))),'image/png'));
+      const fd=new FormData();fd.append('node_id',String(nodeId));fd.append('mask',blob,'mask.png');
+      if(project) fd.append('project',JSON.stringify(project));
+      const response=await fetch('/orion4d_maskpro/save',{method:'POST',body:fd}),result=await response.json();
+      if(!response.ok || !result.ok) throw new Error(result.error || `HTTP ${response.status}`);
+      message(statusEl,'Mask and layers saved.');
+      window.opener?.postMessage({type:'maskpro:saved',nodeId},location.origin);window.close();
+    }catch(error){message(statusEl,String(error.message||error));}
+    finally{aiBusy=false;saveBtn.disabled=false;}
+  });
 
   (async function init(){
     try{
       await listBrushes();
       const metaRes=await fetch(`/orion4d_maskpro/open?node_id=${encodeURIComponent(nodeId)}`,{cache:"no-store"});
-      if(!metaRes.ok){ statusEl.textContent="API open failed."; return; }
+      if(!metaRes.ok){message(statusEl,'Could not open the project.');return;}
       const meta=await metaRes.json();
-      if(!meta.image_exists){ statusEl.textContent="image.png missing. Use “Edit Mask” from the node."; return; }
+      if(!meta.image_exists){message(statusEl,'Missing image.png. Use Edit Mask on the node.');return;}
 
       const imgURL=await toBlobURL(`/orion4d_maskpro/static/maskpro_${nodeId}/image.png?ts=${Date.now()}`);
       const img=new Image(); img.crossOrigin="anonymous";
@@ -701,13 +858,25 @@
       originalBackgroundImage = img;
       const w=meta.w||img.naturalWidth||img.width, h=meta.h||img.naturalHeight||img.height;
       setSize(w,h); drawBackground(originalBackgroundImage);
-      alphaBuf=new Uint8ClampedArray(W*H); currentSelection=new Uint8ClampedArray(W*H); selectionEdges=new Uint8ClampedArray(W*H);
+      alphaBuf=new Uint8ClampedArray(W*H); currentSelection=new Uint8ClampedArray(W*H);
 
       if(meta.mask_exists){
         await loadMaskFromCacheIntoEditor({history:false});
       }
+      layerEditor = window.createMaskProLayerEditor({
+        width:W,height:H,initial:alphaBuf,
+        activeChanged:buffer=>{alphaBuf=buffer;strokeBuffer=null;currentSelection.fill(0);hasActiveSelection=false;outline.setMask(null);window.MaskProLayout.selection(false);polyActive=false;polyPts.length=0;},
+        history:pushHistory,refresh:refreshOverlay,tool:forceTool,currentTool:()=>tool,zoom:()=>zoom,busy:()=>drawing||aiBusy||layerEditor?.transforming()
+      });
+      forceTool("brush"); setEraseUI();
+      if(meta.project_exists){
+        try{
+          const projectResponse=await fetch(`/orion4d_maskpro/static/maskpro_${nodeId}/project.json?ts=${Date.now()}`,{cache:'no-store'});
+          if(!projectResponse.ok) throw new Error(`HTTP ${projectResponse.status}`);
+          layerEditor.load(await projectResponse.json());
+        }catch(error){message(statusEl,'Layers unavailable ({0}). Restored the merged mask.',translate(error.message));}
+      }
 
-      setTool("brush"); setEraseUI();
       qsa(".setting-group").forEach(group => {
         const range = group.querySelector("input[type=range]");
         const number = group.querySelector("input[type=number]");
@@ -726,7 +895,7 @@
       qs("#customRotVal").textContent = `${customRot.value}°`;
       
       fitToViewport(); centerTopView(); refreshOverlay();
-    }catch(e){ statusEl.textContent=String(e?.message||e); }
+    }catch(e){ message(statusEl,String(e?.message||e)); }
   })();
 
 })();

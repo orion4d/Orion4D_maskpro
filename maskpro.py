@@ -2,6 +2,7 @@ import io
 import os
 import time
 import shutil
+import json
 from pathlib import Path
 
 import numpy as np
@@ -78,6 +79,15 @@ def register_routes():
 
     app = PromptServer.instance.app
 
+    # Keep vendor JS outside WEB_DIR: Comfy auto-imports extension JS from there,
+    # including Paper's Node-only helpers, which must never run in its frontend.
+    vendor_route = "/orion4d_maskpro/vendor"
+    if not any(
+        getattr(getattr(r, "resource", None), "canonical", None) == vendor_route + "/{path:.*}"
+        for r in app.router.routes()
+    ):
+        app.router.add_static(vendor_route, str(ROOT_DIR / "vendor"), name="orion4d_maskpro_vendor")
+
     # 1) Static cache: /orion4d_maskpro/static/maskpro_<id>/{files}
     if not any(
         getattr(getattr(r, "resource", None), "canonical", None)
@@ -123,6 +133,7 @@ def register_routes():
                 "node_id": node_id,
                 "image_exists": img_p.exists(),
                 "mask_exists": mask_p.exists(),
+                "project_exists": (slot / "project.json").exists(),
                 "w": w,
                 "h": h,
             }
@@ -136,6 +147,7 @@ def register_routes():
         node_id = None
         image_bytes = None
         mask_bytes = None
+        project_text = None
 
         while True:
             part = await reader.next()
@@ -147,11 +159,27 @@ def register_routes():
                 image_bytes = await part.read()
             elif part.name == "mask":
                 mask_bytes = await part.read()
+            elif part.name == "project":
+                project_text = await part.text()
 
         if not node_id:
             return web.json_response({"ok": False, "error": "missing node_id"}, status=400)
 
         slot = _slot(node_id)
+
+        # Validate the editable document before replacing the Comfy mask.
+        if project_text is not None:
+            try:
+                project = json.loads(project_text)
+                if project.get("version") not in (1, 2) or not isinstance(project.get("layers"), list):
+                    raise ValueError("invalid MaskPro project")
+                if not mask_bytes:
+                    raise ValueError("project requires a flattened mask")
+                with Image.open(io.BytesIO(mask_bytes)) as saved_mask:
+                    if saved_mask.size != (project.get("width"), project.get("height")):
+                        raise ValueError("project and mask dimensions differ")
+            except (ValueError, TypeError, AttributeError, OSError) as e:
+                return web.json_response({"ok": False, "error": str(e)}, status=400)
 
         if image_bytes:
             try:
@@ -161,9 +189,20 @@ def register_routes():
 
         if mask_bytes:
             try:
-                Image.open(io.BytesIO(mask_bytes)).save(slot / "mask.png", "PNG")
+                mask_target = slot / ("mask.pending.png" if project_text is not None else "mask.png")
+                with Image.open(io.BytesIO(mask_bytes)) as mask_image:
+                    mask_image.save(mask_target, "PNG")
+                if project_text is not None:
+                    pending = slot / "project.pending.json"
+                    pending.write_text(project_text, encoding="utf-8")
+                    mask_target.replace(slot / "mask.png")
+                    pending.replace(slot / "project.json")
             except Exception as e:
                 return web.json_response({"ok": False, "error": f"save mask failed: {e}"}, status=500)
+
+        if project_text is None and mask_bytes:
+            # An external replacement invalidates the old editable mask.
+            (slot / "project.json").unlink(missing_ok=True)
 
         return web.json_response({"ok": True})
 
@@ -175,6 +214,7 @@ def register_routes():
         if not node_id:
             return web.json_response({"error": "missing node_id"}, status=400)
         m = (_slot(node_id) / "mask.png")
+        (_slot(node_id) / "project.json").unlink(missing_ok=True)
         if m.exists():
             try:
                 m.unlink()

@@ -387,7 +387,9 @@ function setupMaskPro(node) {
     await fetch("/orion4d_maskpro/save", { method: "POST", body: fd1 });
 
     const inMask = node.inputs?.find((i) => i.name === "mask");
-    if (inMask?.link) {
+    const cacheResponse = await fetch(`/orion4d_maskpro/open?node_id=${node.id}`, { cache: "no-store" });
+    const cacheMeta = cacheResponse.ok ? await cacheResponse.json() : null;
+    if (inMask?.link && !cacheMeta?.project_exists) {
       const up = upstreamWithPreview(app.graph?.links?.[inMask.link]);
       const urlMask = urlFromNodePreview(up);
       const bMask = urlMask ? await fetchBlob(urlMask) : null;
